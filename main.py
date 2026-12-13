@@ -1,5 +1,9 @@
-
+#!/usr/bin/env python3
 import argparse
+import hashlib
+import tempfile
+import contextlib
+import unicodedata
 import collections
 import csv
 import datetime as dt
@@ -32,11 +36,11 @@ PRIORITY_NAMES = {
 
 PATTERNS = {
     "service_failure": re.compile(
-        r"failed|failure|main process exited|start request repeated",
+        r"failed to (?:start|stop|reload)|failed with result|main process exited|start request repeated|unit entered failed state",
         re.I,
     ),
     "authentication": re.compile(
-        r"authentication failure|failed password|invalid user|pam_unix",
+        r"authentication failure|failed password|invalid user|authentication error",
         re.I,
     ),
     "permission": re.compile(
@@ -80,6 +84,10 @@ class Event:
     boot_id: str
     message: str
     categories: list = field(default_factory=list)
+    cursor: str = ""
+    hostname: str = ""
+    machine_id: str = ""
+    fingerprint: str = ""
 
     def to_dict(self):
         return {
@@ -94,6 +102,10 @@ class Event:
             "boot_id": self.boot_id,
             "message": self.message,
             "categories": self.categories,
+            "cursor": self.cursor,
+            "hostname": self.hostname,
+            "machine_id": self.machine_id,
+            "fingerprint": self.fingerprint,
         }
 
 
@@ -114,10 +126,15 @@ def normalize_message(value):
 
 
 def redact(message):
-    return SENSITIVE.sub(
-        lambda match: match.group(1) + "=REDACTED",
-        message,
-    )
+    """Best-effort redaction, not a guarantee of anonymization."""
+    message = re.sub(r'(?i)\b(?:authorization\s*[:=]\s*)?(?:bearer|basic)\s+[^\s,;]+', '[REDACTED AUTH]', message)
+    message = re.sub(r'''(?i)\b(password|passwd|token|secret|api[_-]?key)\s*[:=]\s*(?:"[^"]*"|'[^']*')''', r'\1=REDACTED', message)
+    return SENSITIVE.sub(lambda m: m.group(1) + "=REDACTED", message)
+
+
+def safe_text(value):
+    """Prevent terminal control sequences and embedded line breaks."""
+    return ''.join(ch if not unicodedata.category(ch).startswith('C') else '?' for ch in str(value))
 
 
 def parse_timestamp(value):
@@ -134,9 +151,9 @@ def parse_timestamp(value):
 def parse_priority(value):
     try:
         number = int(value)
-        return number if 0 <= number <= 7 else 6
+        return number if 0 <= number <= 7 else 8
     except (ValueError, TypeError):
-        return 6
+        return 8
 
 
 def classify(message):
@@ -162,7 +179,7 @@ def parse_event(record, redact_sensitive=True):
 
     return Event(
         timestamp=timestamp,
-        priority=parse_priority(record.get("PRIORITY", 6)),
+        priority=parse_priority(record.get("PRIORITY")),
         unit=str(
             record.get("_SYSTEMD_UNIT")
             or record.get("UNIT")
@@ -178,6 +195,10 @@ def parse_event(record, redact_sensitive=True):
         boot_id=str(record.get("_BOOT_ID") or "unknown"),
         message=message,
         categories=classify(message),
+        cursor=str(record.get("__CURSOR") or ""),
+        hostname=str(record.get("_HOSTNAME") or ""),
+        machine_id=str(record.get("_MACHINE_ID") or ""),
+        fingerprint=hashlib.sha256(json.dumps(record, sort_keys=True, ensure_ascii=True).encode()).hexdigest(),
     )
 
 
@@ -221,102 +242,75 @@ def journal_command(args):
 
 
 def load_journal(args):
-    command = journal_command(args)
-
-    try:
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-        )
-    except FileNotFoundError:
-        raise RuntimeError("journalctl is not installed")
-
+    """Bound retained records; spool stderr to avoid pipe deadlocks."""
     events = []
     malformed = 0
+    scanned = 0
+    args.truncated = False
+    args.collection_warning = ""
+    search = re.compile(args.search, re.I) if args.search else None
+    categories = set(args.category or [])
 
-    try:
-        for line in process.stdout:
-            if not line.strip():
+    def collect(stream):
+        nonlocal malformed, scanned
+        while True:
+            line = stream.readline(args.max_record_bytes + 1)
+            if not line:
+                break
+            if scanned >= args.max_records:
+                args.truncated = True
+                break
+            scanned += 1
+            if len(line) > args.max_record_bytes:
+                malformed += 1
+                while line and not line.endswith(b"\n"):
+                    line = stream.readline(args.max_record_bytes + 1)
                 continue
-
             try:
                 record = json.loads(line)
-            except json.JSONDecodeError:
-                malformed += 1
-                continue
-
-            if not isinstance(record, dict):
-                malformed += 1
-                continue
-
-            event = parse_event(
-                record,
-                redact_sensitive=not args.no_redact,
-            )
-
+                event = parse_event(record, not args.no_redact) if isinstance(record, dict) else None
+            except (ValueError, TypeError, RecursionError):
+                event = None
             if event is None:
                 malformed += 1
                 continue
-
-            if args.search and not re.search(
-                args.search,
-                event.message,
-                re.I,
-            ):
+            if search and not search.search(event.message):
                 continue
-
-            if args.category and not (
-                set(args.category) & set(event.categories)
-            ):
+            if categories and not categories.intersection(event.categories):
                 continue
-
             events.append(event)
 
-    except KeyboardInterrupt:
-        process.terminate()
-        process.wait()
-        raise
-
-    stderr = process.stderr.read()
-    return_code = process.wait()
-
-    if return_code:
-        raise RuntimeError(
-            stderr.strip() or
-            f"journalctl exited with status {return_code}"
-        )
-
+    if args.input:
+        with open(args.input, "rb") as stream:
+            collect(stream)
+    else:
+        with tempfile.TemporaryFile() as errors:
+            with subprocess.Popen(journal_command(args), stdout=subprocess.PIPE, stderr=errors) as process:
+                try:
+                    collect(process.stdout)
+                finally:
+                    if process.poll() is None:
+                        if args.truncated or sys.exc_info()[0] is not None:
+                            process.terminate()
+                        try:
+                            process.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+                errors.seek(0)
+                args.collection_warning = redact(errors.read(8192).decode("utf-8", "replace"))
+                if process.returncode and not args.truncated:
+                    raise RuntimeError(args.collection_warning or f"journalctl exited {process.returncode}")
+    args.scanned = scanned
     events.sort(key=lambda event: event.timestamp)
-
     return events, malformed
 
 
 def normalize_signature(message):
-    message = re.sub(
-        r"\b[0-9a-f]{8,}\b",
-        "<hex>",
-        message,
-        flags=re.I,
-    )
-    message = re.sub(
-        r"\b\d+\b",
-        "<number>",
-        message,
-    )
-    message = re.sub(
-        r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
-        "<ip>",
-        message,
-    )
-    message = re.sub(
-        r"\s+",
-        " ",
-        message,
-    )
-    return message.strip().lower()[:300]
+    message = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "<ip>", message)
+    message = re.sub(r"\b[0-9a-f]{8,}\b", "<hex>", message, flags=re.I)
+    message = re.sub(r"\b\d+\b", "<number>", message)
+    return re.sub(r"\s+", " ", message).strip().lower()[:300]
 
 
 def event_buckets(events, interval):
@@ -350,51 +344,22 @@ def detect_bursts(events, interval, threshold):
 
 
 def detect_anomalies(events, interval, sigma):
+    """Sparse population moments, including implicit zero buckets."""
     buckets = event_buckets(events, interval)
-
     if not buckets:
         return []
-
-    first = min(buckets)
-    last = max(buckets)
-
-    counts = [
-        buckets.get(timestamp, 0)
-        for timestamp in range(
-            first,
-            last + interval,
-            interval,
-        )
-    ]
-
-    if len(counts) < 3:
+    count = (max(buckets) - min(buckets)) // interval + 1
+    if count < 3:
         return []
-
-    mean = statistics.mean(counts)
-    deviation = statistics.pstdev(counts)
-
-    if deviation == 0:
+    mean = sum(buckets.values()) / count
+    variance = max(0.0, sum(v*v for v in buckets.values()) / count - mean*mean)
+    if not variance:
         return []
-
-    results = []
-
-    for index, count in enumerate(counts):
-        score = (count - mean) / deviation
-
-        if score >= sigma:
-            timestamp = first + index * interval
-
-            results.append({
-                "start": dt.datetime.fromtimestamp(
-                    timestamp,
-                    tz=UTC,
-                ).isoformat(),
-                "events": count,
-                "z_score": round(score, 3),
-                "baseline_mean": round(mean, 3),
-            })
-
-    return results
+    deviation = math.sqrt(variance)
+    return [{"start": dt.datetime.fromtimestamp(t, tz=UTC).isoformat(),
+             "events": v, "z_score": round((v-mean)/deviation, 3),
+             "baseline_mean": round(mean, 3)}
+            for t, v in sorted(buckets.items()) if (v-mean)/deviation >= sigma]
 
 
 def repeated_messages(events, minimum, limit):
@@ -578,7 +543,10 @@ def build_report(events, malformed, args):
     report = {
         "tool": "journal-forensics",
         "generated_at": dt.datetime.now(UTC).isoformat(),
-        "hostname": os.uname().nodename,
+        "hostname": ", ".join(sorted({e.hostname for e in events if e.hostname})) or "unknown",
+        "version": "2.0.0",
+        "collection": {"scanned": args.scanned, "truncated": args.truncated, "warning": args.collection_warning, "source": "jsonl" if args.input else "journalctl", "complete": not (args.truncated or malformed or args.collection_warning)},
+        "unknown_priority": priorities.get(8, 0),
         "parameters": {
             "since": args.since,
             "until": args.until,
@@ -653,15 +621,12 @@ def print_section(name):
 
 def print_table(headers, rows):
     rows = [
-        [str(value) for value in row]
+        [safe_text(value) for value in row]
         for row in rows
     ]
 
     widths = [
-        max(
-            len(str(header)),
-            *(len(row[index]) for row in rows),
-        )
+        max([len(str(header))] + [len(row[index]) for row in rows])
         for index, header in enumerate(headers)
     ]
 
@@ -831,6 +796,10 @@ def export_csv(events, destination):
         "unit",
         "identifier",
         "pid",
+        "cursor",
+        "hostname",
+        "machine_id",
+        "fingerprint",
         "boot_id",
         "message",
         "categories",
@@ -859,7 +828,7 @@ def export_csv(events, destination):
             record["categories"] = ",".join(
                 record["categories"]
             )
-            writer.writerow(record)
+            writer.writerow({k: ("'" + v if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@")) else v) for k, v in record.items()})
     finally:
         if destination:
             stream.close()
@@ -910,6 +879,15 @@ def build_parser():
     parser.add_argument("--include-events", action="store_true")
     parser.add_argument("--no-redact", action="store_true")
 
+    parser.add_argument("--version", action="version", version="journal-forensics 2.0.0")
+    parser.add_argument("--input", help="Offline journalctl JSONL input; journalctl selectors do not apply")
+    parser.add_argument("--max-records", type=int, default=50000)
+    parser.add_argument("--max-record-bytes", type=int, default=262144)
+    parser.add_argument("--dashboard", action="store_true")
+    parser.add_argument("--timeline", action="store_true")
+    parser.add_argument("--correlate", action="store_true")
+    parser.add_argument("--baseline")
+    parser.add_argument("--compare")
     return parser
 
 
@@ -919,6 +897,8 @@ def validate_args(parser, args):
         "interval",
         "burst_threshold",
         "repeat_threshold",
+        "max_records",
+        "max_record_bytes",
     ):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
@@ -929,6 +909,8 @@ def validate_args(parser, args):
     if args.lines is not None and args.lines <= 0:
         parser.error("--lines must be positive")
 
+    if args.input and (args.unit or args.boot is not None or args.priority is not None or args.directory or args.user or args.lines or args.until or args.since != "24 hours ago"):
+        parser.error("journalctl selectors cannot be combined with --input")
     if args.search:
         try:
             re.compile(args.search)
@@ -936,62 +918,103 @@ def validate_args(parser, args):
             parser.error(f"Invalid search expression: {error}")
 
 
+@contextlib.contextmanager
+def private_output(destination):
+    """Atomic replacement with mode 0600; never follow destination symlinks."""
+    if not destination:
+        yield sys.stdout
+        return
+    path = Path(destination)
+    fd, temporary = tempfile.mkstemp(prefix=".journal-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def add_views(report, events, args):
+    if args.timeline or args.dashboard:
+        report["timeline"] = [{"start": dt.datetime.fromtimestamp(t, UTC).isoformat(), "events": n}
+                              for t, n in sorted(event_buckets(events, args.interval).items())]
+    if args.correlate or args.dashboard:
+        groups = collections.Counter((e.machine_id, e.boot_id, e.unit, c,
+                    int(e.timestamp.timestamp()) // args.interval * args.interval)
+                    for e in events for c in e.categories)
+        report["clusters"] = [{"machine_id": m, "boot_id": b, "unit": u, "category": c,
+                              "start": dt.datetime.fromtimestamp(t, UTC).isoformat(), "events": n}
+                              for (m,b,u,c,t),n in groups.most_common(args.top) if n >= args.repeat_threshold]
+    if args.compare:
+        with open(args.compare, encoding="utf-8") as stream:
+            previous = json.load(stream)
+        if previous.get("tool") != "journal-forensics":
+            raise ValueError("Invalid baseline")
+        report["comparison"] = {k: v - previous.get("summary", {}).get(k, 0)
+                                for k,v in report["summary"].items() if isinstance(v, int)}
+        report["comparison_note"] = "Raw count differences; collection windows and completeness may differ."
+
+
+def render_views(report, args):
+    print_section("Collection status")
+    print(safe_text(report["collection"]))
+    for key in ("timeline", "clusters", "comparison"):
+        if key in report:
+            print_section(key.title())
+            values = report[key]
+            for item in (values[:args.top] if isinstance(values, list) else [values]):
+                print(safe_text(item))
+    if args.dashboard:
+        print_section("Priority distribution")
+        maximum = max(report["priorities"].values(), default=1)
+        for name, count in report["priorities"].items():
+            bar = "#" * round(32 * count / maximum)
+            print(f"{name:>8} {bar:<32} {count}")
+
+
+class SafeTerminal:
+    """Sanitize untrusted text while retaining intentional line breaks."""
+    def __init__(self, stream):
+        self.stream = stream
+    def write(self, value):
+        return self.stream.write("".join(c if c == "\n" or not unicodedata.category(c).startswith("C") else "?" for c in value))
+    def flush(self):
+        self.stream.flush()
+
+
 def main():
     parser = build_parser()
     args = parser.parse_args()
-
     validate_args(parser, args)
-
     try:
         events, malformed = load_journal(args)
-
-        report = build_report(
-            events,
-            malformed,
-            args,
-        )
-
-        if args.format == "text":
-            if args.output:
-                original = sys.stdout
-
-                try:
-                    with open(
-                        args.output,
-                        "w",
-                        encoding="utf-8",
-                    ) as stream:
-                        sys.stdout = stream
-                        render_text(report)
-                finally:
-                    sys.stdout = original
-            else:
-                render_text(report)
-
-        elif args.format == "json":
-            export_json(report, args.output)
-
-        elif args.format == "jsonl":
-            export_jsonl(events, args.output)
-
-        elif args.format == "csv":
-            export_csv(events, args.output)
-
+        report = build_report(events, malformed, args)
+        add_views(report, events, args)
+        if args.baseline:
+            with private_output(args.baseline) as stream:
+                json.dump(report, stream, indent=2, ensure_ascii=True)
+                stream.write("\n")
+        with private_output(args.output) as stream:
+            with contextlib.redirect_stdout(SafeTerminal(stream) if args.format == "text" else stream):
+                if args.format == "text":
+                    render_text(report)
+                    render_views(report, args)
+                elif args.format == "json":
+                    export_json(report, None)
+                elif args.format == "jsonl":
+                    export_jsonl(events, None)
+                else:
+                    export_csv(events, None)
+        if not report["collection"]["complete"]:
+            print("Warning: collection incomplete or diagnostics present", file=sys.stderr)
         return 0
-
     except KeyboardInterrupt:
-        print("Interrupted", file=sys.stderr)
         return 130
-
-    except (
-        RuntimeError,
-        OSError,
-        ValueError,
-    ) as error:
-        print(
-            f"journal-forensics: {error}",
-            file=sys.stderr,
-        )
+    except (RuntimeError, OSError, ValueError, TypeError) as error:
+        print("journal-forensics: " + safe_text(error), file=sys.stderr)
         return 1
 
 
